@@ -14,18 +14,21 @@ import (
 )
 
 type config struct {
-	image    string
-	beta     bool
-	services []string
-	workdir  string
-	start    time.Time
-	keepImgs int
-	keepRevs int
-	project  string
-	region   string
+	image        string
+	beta         bool
+	services     []string
+	workdir      string
+	start        time.Time
+	keepImgs     int
+	keepRevs     int
+	project      string
+	region       string
 	registryHost string
-	lang     language
+	lang         language
+	gitSHA       string
 }
+
+const gitTrafficTagPrefix = "git-"
 
 func main() {
 	cfg, err := parseConfig()
@@ -98,18 +101,24 @@ func parseConfig() (*config, error) {
 		return nil, err
 	}
 
+	gitSHA, err := resolveGitSHA(workdir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warn: could not resolve git SHA, skipping Cloud Run git tag: %v\n", err)
+	}
+
 	return &config{
-		image:    *image,
-		beta:     *beta,
-		services: services,
-		workdir:  workdir,
-		start:    time.Now(),
-		keepImgs: *keepImgs,
-		keepRevs: *keepRevs,
-		project:  *project,
-		region:   *region,
+		image:        *image,
+		beta:         *beta,
+		services:     services,
+		workdir:      workdir,
+		start:        time.Now(),
+		keepImgs:     *keepImgs,
+		keepRevs:     *keepRevs,
+		project:      *project,
+		region:       *region,
 		registryHost: host,
-		lang:     projectLang,
+		lang:         projectLang,
+		gitSHA:       gitSHA,
 	}, nil
 }
 
@@ -227,6 +236,25 @@ func parseDigest(output string) (string, error) {
 	return "", errors.New("digest not found in output")
 }
 
+func resolveGitSHA(dir string) (string, error) {
+	output, err := runCommandCapture(dir, "git", "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+
+	sha := strings.ToLower(strings.TrimSpace(output))
+	if sha == "" {
+		return "", errors.New("empty git SHA")
+	}
+	for _, ch := range sha {
+		if !strings.ContainsRune("0123456789abcdef", ch) {
+			return "", fmt.Errorf("invalid git SHA %q", sha)
+		}
+	}
+
+	return sha, nil
+}
+
 func deployServices(cfg *config, image string) error {
 	var wg sync.WaitGroup
 	errs := make(chan error, len(cfg.services))
@@ -276,10 +304,24 @@ func deployService(cfg *config, service, image string) error {
 	}
 
 	logStep(cfg, fmt.Sprintf("Migrating %s...", service))
-	if err := runCommandStreaming(cfg.workdir, "gcloud", "run", "services", "update-traffic", service,
+	updateTrafficArgs := []string{
+		"run", "services", "update-traffic", service,
 		"--to-latest",
-		"--region="+cfg.region,
-	); err != nil {
+		"--region=" + cfg.region,
+		"--project=" + cfg.project,
+	}
+	if cfg.gitSHA != "" {
+		gitTrafficTag := gitTrafficTagPrefix + cfg.gitSHA
+		oldGitTags, err := listServiceGitTags(cfg, service)
+		if err != nil {
+			return fmt.Errorf("list git tags for %s: %w", service, err)
+		}
+		if len(oldGitTags) > 0 {
+			updateTrafficArgs = append(updateTrafficArgs, "--remove-tags="+strings.Join(oldGitTags, ","))
+		}
+		updateTrafficArgs = append(updateTrafficArgs, "--update-tags="+gitTrafficTag+"=LATEST")
+	}
+	if err := runCommandStreaming(cfg.workdir, "gcloud", updateTrafficArgs...); err != nil {
 		return fmt.Errorf("update traffic for %s: %w", service, err)
 	}
 
@@ -293,6 +335,7 @@ func deployService(cfg *config, service, image string) error {
 		logStep(cfg, fmt.Sprintf("Deleting %s...", revision))
 		if err := runCommandStreaming(cfg.workdir, "gcloud", "run", "revisions", "delete", revision,
 			"--region="+cfg.region,
+			"--project="+cfg.project,
 			"-q",
 		); err != nil {
 			return fmt.Errorf("delete revision %s: %w", revision, err)
@@ -306,6 +349,7 @@ func deployService(cfg *config, service, image string) error {
 func listRevisions(cfg *config, service string) ([]string, error) {
 	output, err := runCommandCapture(cfg.workdir, "gcloud", "run", "revisions", "list",
 		"--region="+cfg.region,
+		"--project="+cfg.project,
 		"--service="+service,
 		`--format=value(metadata.name)`,
 	)
@@ -321,6 +365,58 @@ func listRevisions(cfg *config, service string) ([]string, error) {
 		}
 	}
 	return revisions, nil
+}
+
+func listServiceGitTags(cfg *config, service string) ([]string, error) {
+	output, err := runCommandCapture(
+		cfg.workdir,
+		"gcloud", "run", "services", "describe", service,
+		"--region="+cfg.region,
+		"--project="+cfg.project,
+		"--format=json",
+	)
+	if err != nil {
+		return nil, fmt.Errorf("describe service: %w\n%s", err, output)
+	}
+
+	type trafficTarget struct {
+		Tag string `json:"tag"`
+	}
+	type serviceStatus struct {
+		Traffic []trafficTarget `json:"traffic"`
+	}
+	type serviceSpec struct {
+		Traffic []trafficTarget `json:"traffic"`
+	}
+	type serviceDescription struct {
+		Traffic []trafficTarget `json:"traffic"`
+		Status  serviceStatus   `json:"status"`
+		Spec    serviceSpec     `json:"spec"`
+	}
+
+	var description serviceDescription
+	if err := json.Unmarshal([]byte(output), &description); err != nil {
+		return nil, fmt.Errorf("parse service json: %w", err)
+	}
+
+	seen := map[string]struct{}{}
+	tags := make([]string, 0)
+	allTraffic := append([]trafficTarget{}, description.Traffic...)
+	allTraffic = append(allTraffic, description.Status.Traffic...)
+	allTraffic = append(allTraffic, description.Spec.Traffic...)
+	for _, target := range allTraffic {
+		tag := strings.TrimSpace(target.Tag)
+		if tag == "" || !strings.HasPrefix(tag, gitTrafficTagPrefix) {
+			continue
+		}
+		if _, ok := seen[tag]; ok {
+			continue
+		}
+		seen[tag] = struct{}{}
+		tags = append(tags, tag)
+	}
+
+	return tags, nil
 }
 
 func cleanupOldImages(cfg *config, image string) error {
